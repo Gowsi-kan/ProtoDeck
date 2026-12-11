@@ -18,7 +18,7 @@ public static class DynamicInvoker
     {
         try
         {
-            return ProtoJsonCodec.Decode(bytes, output).ToJsonString(ProtoJsonCodec.Pretty);
+            return ProtoJsonCodec.Decode(bytes, output)?.ToJsonString(ProtoJsonCodec.Pretty) ?? "null";
         }
         catch (Exception e)
         {

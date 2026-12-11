@@ -53,15 +53,18 @@ public static class ProtoJsonCodec
     public static byte[] EncodeMessage(MessageDescriptor type, JsonElement json) =>
         Build(o => WriteMessage(o, type, json));
 
-    public static JsonNode Decode(byte[] data, MessageDescriptor type) => DecodeMessage(data, type);
+    public static JsonNode? Decode(byte[] data, MessageDescriptor type) => DecodeMessage(data, type);
 
     /// <summary>Skeleton request with every field present at its default value.</summary>
-    public static JsonNode Template(MessageDescriptor type, HashSet<string>? stack = null)
+    public static JsonNode? Template(MessageDescriptor type, HashSet<string>? stack = null)
     {
         switch (type.FullName)
         {
             case "google.protobuf.Timestamp": return S("1970-01-01T00:00:00Z");
             case "google.protobuf.Duration": return S("0s");
+            case "google.protobuf.Struct": return new JsonObject();
+            case "google.protobuf.Value": return null;
+            case "google.protobuf.ListValue": return new JsonArray();
         }
         if (Wrappers.Contains(type.FullName)) return DefaultValue(type.FindFieldByNumber(1));
 
@@ -74,7 +77,7 @@ public static class ProtoJsonCodec
         {
             if (f.RealContainingOneof is { } oneof && !seenOneofs.Add(oneof)) continue; // first member of each oneof only
 
-            JsonNode node;
+            JsonNode? node;
             if (f.IsMap) node = new JsonObject();
             else if (f.IsRepeated) node = new JsonArray();
             else if (f.FieldType == FieldType.Message) node = Template(f.MessageType, stack);
@@ -100,6 +103,28 @@ public static class ProtoJsonCodec
     private static void WriteMessage(CodedOutputStream o, MessageDescriptor type, JsonElement json)
     {
         var name = type.FullName;
+
+        if (name == "google.protobuf.Struct")
+        {
+            if (json.ValueKind != JsonValueKind.Object)
+                throw new FormatException("Expected a JSON object for google.protobuf.Struct.");
+            WriteField(o, type.FindFieldByNumber(1), json);
+            return;
+        }
+
+        if (name == "google.protobuf.Value")
+        {
+            WriteValue(o, type, json);
+            return;
+        }
+
+        if (name == "google.protobuf.ListValue")
+        {
+            if (json.ValueKind != JsonValueKind.Array)
+                throw new FormatException("Expected a JSON array for google.protobuf.ListValue.");
+            WriteField(o, type.FindFieldByNumber(1), json);
+            return;
+        }
 
         if (name == "google.protobuf.Timestamp")
         {
@@ -146,6 +171,24 @@ public static class ProtoJsonCodec
         }
     }
 
+    private static void WriteValue(CodedOutputStream o, MessageDescriptor type, JsonElement json)
+    {
+        var fieldNumber = json.ValueKind switch
+        {
+            JsonValueKind.Null => 1,
+            JsonValueKind.Number => 2,
+            JsonValueKind.String => 3,
+            JsonValueKind.True or JsonValueKind.False => 4,
+            JsonValueKind.Object => 5,
+            JsonValueKind.Array => 6,
+            _ => throw new FormatException($"Unsupported JSON value: {json.ValueKind}.")
+        };
+        var value = fieldNumber == 1
+            ? JsonSerializer.SerializeToElement(0)
+            : json;
+        WriteSingular(o, type.FindFieldByNumber(fieldNumber), value);
+    }
+
     private static void WriteSecondsNanos(CodedOutputStream o, long secs, int nanos)
     {
         if (secs != 0) { o.WriteTag(1, WireFormat.WireType.Varint); o.WriteInt64(secs); }
@@ -173,7 +216,7 @@ public static class ProtoJsonCodec
         if (f.IsRepeated)
         {
             if (v.ValueKind != JsonValueKind.Array) throw new FormatException("expected an array.");
-            if (f.IsPacked)
+            if (f.IsPacked && IsPackable(f.FieldType))
             {
                 var packed = Build(po => { foreach (var item in v.EnumerateArray()) WriteScalar(po, f, item); });
                 if (packed.Length == 0) return;
@@ -286,7 +329,7 @@ public static class ProtoJsonCodec
 
     // ───────────────────────── decoding ─────────────────────────
 
-    private static JsonNode DecodeMessage(byte[] data, MessageDescriptor type)
+    private static JsonNode? DecodeMessage(byte[] data, MessageDescriptor type)
     {
         var obj = new JsonObject();
         var input = new CodedInputStream(data);
@@ -326,18 +369,30 @@ public static class ProtoJsonCodec
         }
 
         var name = type.FullName;
+        if (name == "google.protobuf.Struct")
+            return obj["fields"] is JsonObject fields ? fields.DeepClone() : new JsonObject();
+        if (name == "google.protobuf.ListValue")
+            return obj["values"] is JsonArray values ? values.DeepClone() : new JsonArray();
+        if (name == "google.protobuf.Value")
+        {
+            if (obj.ContainsKey("nullValue")) return null;
+            foreach (var fieldName in new[] { "numberValue", "stringValue", "boolValue", "structValue", "listValue" })
+                if (obj[fieldName] is { } value) return value.DeepClone();
+            return null;
+        }
         if (name == "google.protobuf.Timestamp") return TimestampJson(obj);
         if (name == "google.protobuf.Duration") return DurationJson(obj);
         if (Wrappers.Contains(name)) return obj["value"]?.DeepClone() ?? DefaultValue(type.FindFieldByNumber(1));
         return obj;
     }
 
-    private static (string Key, JsonNode Value) DecodeMapEntry(byte[] bytes, MessageDescriptor entry)
+    private static (string Key, JsonNode? Value) DecodeMapEntry(byte[] bytes, MessageDescriptor entry)
     {
         var kf = entry.FindFieldByNumber(1);
         var vf = entry.FindFieldByNumber(2);
         var input = new CodedInputStream(bytes);
         JsonNode? key = null, value = null;
+        var hasValue = false;
         uint tag;
 
         while ((tag = input.ReadTag()) != 0)
@@ -345,18 +400,22 @@ public static class ProtoJsonCodec
             switch (WireFormat.GetTagFieldNumber(tag))
             {
                 case 1: key = ReadSingular(input, kf); break;
-                case 2: value = ReadSingular(input, vf); break;
+                case 2:
+                    value = ReadSingular(input, vf);
+                    hasValue = true;
+                    break;
                 default: input.SkipLastField(); break;
             }
         }
 
         key ??= DefaultValue(kf);
-        value ??= DefaultValue(vf);
-        var keyText = key is JsonValue jv && jv.TryGetValue<string>(out var s) ? s : key.ToJsonString();
+        if (!hasValue) value = DefaultValue(vf);
+        var keyNode = key ?? throw new InvalidOperationException("Decoded map entry has no key.");
+        var keyText = keyNode is JsonValue jv && jv.TryGetValue<string>(out var s) ? s : keyNode.ToJsonString();
         return (keyText, value);
     }
 
-    private static JsonNode ReadSingular(CodedInputStream input, FieldDescriptor f) => f.FieldType switch
+    private static JsonNode? ReadSingular(CodedInputStream input, FieldDescriptor f) => f.FieldType switch
     {
         FieldType.Message => DecodeMessage(input.ReadBytes().ToByteArray(), f.MessageType),
         FieldType.Group => throw new NotSupportedException("Group fields are not supported."),
@@ -421,13 +480,19 @@ public static class ProtoJsonCodec
     private static JsonNode Dbl(double d) =>
         double.IsFinite(d) ? JsonValue.Create(d) : S(d.ToString(CultureInfo.InvariantCulture)); // "NaN" / "Infinity"
 
-    private static JsonNode DefaultValue(FieldDescriptor f) => f.FieldType switch
+    private static JsonNode? DefaultValue(FieldDescriptor f) => f.FieldType switch
     {
         FieldType.Int64 or FieldType.UInt64 or FieldType.Fixed64 or FieldType.SFixed64 or FieldType.SInt64 => S("0"),
         FieldType.Bool => JsonValue.Create(false),
         FieldType.String or FieldType.Bytes => S(""),
         FieldType.Enum => S(f.EnumType.Values[0].Name),
-        FieldType.Message => new JsonObject(),
+        FieldType.Message => f.MessageType.FullName switch
+        {
+            "google.protobuf.Struct" => new JsonObject(),
+            "google.protobuf.Value" => null,
+            "google.protobuf.ListValue" => new JsonArray(),
+            _ => new JsonObject()
+        },
         _ => N(0)
     };
 }

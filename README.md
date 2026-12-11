@@ -102,8 +102,10 @@ Request and response editors use protobuf JSON conventions:
 | `map` | JSON object |
 | `NaN`, positive/negative infinity | `"NaN"`, `"Infinity"`, `"-Infinity"` |
 
-`Struct`, `Value`, `Any`, and `FieldMask` are currently handled as regular
-messages using their raw field layout.
+`Struct`, `Value`, and `ListValue` use their standard protobuf JSON
+representations, so dynamic objects and arrays can be used in request fields.
+`Any` and `FieldMask` are currently handled as regular messages using their raw
+field layout.
 
 ## Publishing
 

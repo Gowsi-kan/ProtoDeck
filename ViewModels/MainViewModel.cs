@@ -162,12 +162,12 @@ public sealed partial class MainViewModel : ObservableObject
 
         MethodName = $"{value.Service.FullName}/{value.Name}";
         MethodKind = Kind(value).ToUpperInvariant();
-        ResponseShapeText = ProtoJsonCodec.Template(value.OutputType).ToJsonString(ProtoJsonCodec.Pretty);
+        ResponseShapeText = ProtoJsonCodec.Template(value.OutputType)?.ToJsonString(ProtoJsonCodec.Pretty) ?? "null";
         if (!_suppressTemplate) ApplyTemplate(value);
     }
 
     private void ApplyTemplate(MethodDescriptor method) =>
-        Body = ProtoJsonCodec.Template(method.InputType).ToJsonString(ProtoJsonCodec.Pretty);
+        Body = ProtoJsonCodec.Template(method.InputType)?.ToJsonString(ProtoJsonCodec.Pretty) ?? "null";
 
     private static string Kind(MethodDescriptor m) => (m.IsClientStreaming, m.IsServerStreaming) switch
     {
